@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -173,6 +175,12 @@ func (o *Orchestrator) releasePreparedVM(ctx context.Context, runID string) erro
 		o.detachedPortsPending = map[string]struct{}{}
 	}
 	o.detachedPortsPending[lease.Port] = struct{}{}
+	// The runner stop fence has completed and a remaining lease proves that
+	// no sandbox adopted these files. Crash-killed holders cannot run Close.
+	// Reclaim their private material BEFORE forgetting durable retry ownership.
+	if err = o.removeRetiredPreparedFiles(runID); err != nil {
+		return err
+	}
 	if err = o.st.DeletePreparedVM(ctx, runID); err != nil {
 		return err
 	}
@@ -247,4 +255,75 @@ func (o *Orchestrator) adoptPreparedForLaunch(ctx context.Context, sb *types.San
 }
 func (o *Orchestrator) finishFailedPreparedAdmission(_ context.Context, attempt *launchAttempt, sb *types.Sandbox, cause error) error {
 	return errors.Join(cause, o.rollbackLaunch(attempt, sb))
+}
+
+func (o *Orchestrator) removeRetiredPreparedFiles(runID string) error {
+	if runID == "" || runID == "." || runID == ".." || filepath.Base(runID) != runID || strings.ContainsAny(runID, "/\\") {
+		return errors.New("invalid retired slot identity")
+	}
+	for _, root := range []string{o.cfg.Paths.BaseRoot, o.cfg.Paths.RunRoot} {
+		if root == "" {
+			continue
+		} // No configured directory in an in-memory deployment.
+		parent := filepath.Join(root, "sandboxes")
+		release, err := lockRetiredPreparedFiles(filepath.Join(parent, runID))
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := os.RemoveAll(filepath.Join(parent, runID)); err != nil {
+			return err
+		}
+		f, err := os.Open(parent)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err = errors.Join(f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A stopped VM alone does not prove that its shared controller finished disk
+// cleanup. Acquire whole-file OFD locks, plus fresh-initializer flock claims,
+// before unlinking. Busy handles retain the lease and use the existing retry.
+func lockRetiredPreparedFiles(root string) (func(), error) {
+	var held []*os.File
+	release := func() {
+		for _, f := range held {
+			f.Close()
+		}
+	}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || (!strings.HasSuffix(d.Name(), ".lock") && !strings.HasPrefix(d.Name(), ".claim-")) {
+			return nil
+		}
+		f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW, 0)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		held = append(held, f)
+		if err = unix.FcntlFlock(f.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0}); err != nil {
+			return err
+		}
+		return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	})
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }

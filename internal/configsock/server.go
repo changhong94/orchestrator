@@ -903,6 +903,13 @@ func (s *Server) handleRunAssignment(w http.ResponseWriter, r *http.Request) {
 		out.Bootstrap = spec
 	}
 	writeJSON(w, http.StatusOK, out)
+	// This authenticated long-poll reply releases the prepared runtime. Flush
+	// it before the deferred diagnostic: a blocked log sink must not hold an
+	// otherwise complete assignment in net/http's response buffer. All exact
+	// peer/run checks and assignment publication barriers above still apply.
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func (s *Server) handleSandboxResult(w http.ResponseWriter, r *http.Request) {
