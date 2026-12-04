@@ -83,9 +83,13 @@ def prepare(args):
         raise ValueError('read budget must be between 0 and 512 MiB')
     console = json.loads(args.console.read_text())
     image = json.loads(args.image.read_text())
-    identity = dict(image_template=image['template_id'], image_digest=image['manifest'],
+    identity = dict(image_template=image['template_id'],
                     read_budget_bytes=args.read_budget, policy_version=1,
                     api=console['api'], credential_fingerprint=hashlib.sha256(console['key'].encode()).hexdigest())
+    if 'manifest' in image:
+        identity['image_digest'] = image['manifest']
+    else:
+        identity['source_identity'] = image['source_identity']
     args.output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # The caller owns this directory; the lock covers preparation and publication.
     with open(str(args.output) + '.lock', 'a') as lock:

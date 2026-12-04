@@ -33,3 +33,31 @@ class PausePublicationTest(unittest.TestCase):
         with patch.object(prepare.urllib.request, 'urlopen', side_effect=[io.BytesIO(b'{}'), io.BytesIO(b'{}')]):
             with self.assertRaises(RuntimeError):
                 prepare.pause_and_publish({'api': 'http://test', 'key': 'key'}, 'seed')
+
+class DemandPreparationTest(unittest.TestCase):
+    def test_immutable_source_identity_and_reuse(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'console').write_text(json.dumps({'api': 'http://test', 'key': 'tenant'}))
+            (root / 'image').write_text(json.dumps({'template_id': 'immutable-image', 'source_identity': 'immutable-image'}))
+            args = types.SimpleNamespace(console=root/'console', image=root/'image',
+                output=root/'catalog', read_budget=0, proxy='http://proxy')
+            seed = Mock()
+            seed.sandbox_id = 'seed'
+            seed.commands.run.return_value = types.SimpleNamespace(exit_code=0,
+                stdout=json.dumps({'errors':0, 'application_executed':False}), stderr='')
+            sdk = Mock()
+            sdk.create.return_value = seed
+            with patch.object(prepare, 'Sandbox', sdk), patch.object(prepare, 'pause_and_publish',
+                    return_value={'templateID':'snapshot', 'metadata':{}}), patch.object(prepare, 'prime_restore'):
+                result = prepare.prepare(args)
+                self.assertEqual(result['identity']['source_identity'], 'immutable-image')
+                self.assertNotIn('image_digest', result['identity'])
+                self.assertEqual(seed.commands.run.call_args.args[0], '/opt/sandbox-runtime/bin/image-metadata / 0')
+                self.assertTrue(sdk.create.call_args.kwargs['metadata'])
+                prepare.prepare(args)
+                self.assertEqual(sdk.create.call_count, 1)
+                seed.kill.assert_called_once()

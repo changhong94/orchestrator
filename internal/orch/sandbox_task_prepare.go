@@ -470,12 +470,24 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		committedSource.Ref = summary.DerivedSandboxRef
 	}
 	markReady("metadata")
-	changed, err = o.st.CommitPreparedRunning(launchCtx, sb, summary.RootSource, summary.DerivedSandboxRef)
-	if err != nil {
-		return launchFailed("runtime", fmt.Errorf("orch: commit launch %s: %w", sb.ID, err))
+	asyncStartup := rtconfig.AsyncStartupDurability()
+	expectedStartup := cloneSandbox(sb)
+	commitStartup := func() error {
+		changed, err := o.st.CommitPreparedRunning(launchCtx, expectedStartup, summary.RootSource, summary.DerivedSandboxRef)
+		if err != nil {
+			return launchFailed("runtime", fmt.Errorf("orch: commit launch %s: %w", sb.ID, err))
+		}
+		if !changed {
+			return launchFailed("runtime", errLaunchOwnershipLost)
+		}
+		return nil
 	}
-	if !changed {
-		return launchFailed("runtime", fmt.Errorf("orch: commit launch %s: exact runner ownership lost: %w", sb.ID, errLaunchOwnershipLost))
+	if asyncStartup {
+		if err := writeStartupWitness(expectedStartup, summary.RootSource, summary.DerivedSandboxRef); err != nil {
+			return launchFailed("runtime", err)
+		}
+	} else if err := commitStartup(); err != nil {
+		return err
 	}
 	markReady("durable_running_commit")
 	if attempt.Kind() == launchResume {
@@ -504,14 +516,28 @@ func (o *Orchestrator) launchArtifactSandbox(ctx context.Context, attempt *launc
 		running.LaunchMode = ""
 		o.cache(running)
 	}
-	sb.State = types.StateRunning
-	sb.ResumeSource = committedSource
-	sb.LaunchMode = ""
-	sb.DeadlineUnix = running.DeadlineUnix
 	markReady("cache")
 	o.publishUpsert(running)
 	o.observeSandboxUpsert(running)
 	markReady("publication")
+	if asyncStartup {
+		// This launch worker remains the bounded owner of the pending commit.
+		// Lifecycle mutation stays fenced while exec uses the published route.
+		// On failure normal launch rollback revokes that route and cleans the VM.
+		if err := commitStartup(); err != nil {
+			// Do not permit restart adoption after a known failed commit.
+			// sb must retain its durable Starting identity for exact-owner
+			// rollback; only the separately published cache is volatile.
+			_ = os.Remove(startupWitnessPath(expectedStartup))
+			return err
+		}
+		_ = os.Remove(startupWitnessPath(expectedStartup))
+		o.log.Info("startup metadata durable", "sid", sb.ID, "end_ns", time.Now().UnixNano())
+	}
+	sb.State = types.StateRunning
+	sb.ResumeSource = committedSource
+	sb.LaunchMode = ""
+	sb.DeadlineUnix = running.DeadlineUnix
 	return nil
 }
 

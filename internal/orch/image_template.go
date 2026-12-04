@@ -2,6 +2,7 @@ package orch
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,10 @@ import (
 // semantics. Snapshot restore still performs identity renewal and mandatory
 // agent initialization before publishing Ready.
 func (o *Orchestrator) selectImageTemplate(req api.CreateReq) (api.CreateReq, error) {
+	return o.selectImageTemplateContext(context.Background(), req)
+}
+
+func (o *Orchestrator) selectImageTemplateContext(ctx context.Context, req api.CreateReq) (api.CreateReq, error) {
 	if len(req.Metadata) != 0 || len(req.EnvVars) != 0 || len(req.Workspaces) != 0 || req.MMDSHeader != nil || req.AutoReset {
 		return req, nil
 	}
@@ -28,7 +33,15 @@ func (o *Orchestrator) selectImageTemplate(req api.CreateReq) (api.CreateReq, er
 		return req, nil
 	}
 	fingerprint := sha256.Sum256([]byte(req.APIKey))
-	for _, path := range o.cfg.ImageTemplateCatalogs {
+	paths := append([]string(nil), o.cfg.ImageTemplateCatalogs...)
+	if o.cfg.ImageTemplatePreparation != nil {
+		path, err := o.ensureImageTemplate(ctx, req)
+		if err != nil {
+			return req, err
+		}
+		paths = append([]string{path}, paths...)
+	}
+	for _, path := range paths {
 		if !filepath.IsAbs(path) {
 			return req, fmt.Errorf("image template catalog path must be absolute")
 		}
@@ -58,6 +71,9 @@ func (o *Orchestrator) selectImageTemplate(req api.CreateReq) (api.CreateReq, er
 			o.imageTemplateCatalogCache.Store(path, &imageTemplateCatalogEntry{raw: raw, catalog: catalog})
 		}
 		if catalog.Identity.Image != req.TemplateID || catalog.Identity.Credential != hex.EncodeToString(fingerprint[:]) {
+			if o.cfg.ImageTemplatePreparation != nil && path == paths[0] {
+				return req, fmt.Errorf("prepared catalog identity mismatch")
+			}
 			continue
 		}
 		snapshot, err := types.ParseTemplateID(catalog.Template.ID)

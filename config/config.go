@@ -49,7 +49,13 @@ const (
 // Runtime objects, discovered executable paths, and provider state never live
 // in this value, so it can be safely cloned and serialized for component
 // bootstrap.
+type ImageTemplatePreparationConfig struct {
+	Directory string   `yaml:"directory" json:"directory"`
+	Command   []string `yaml:"command" json:"command"`
+}
+
 type Conductor struct {
+	ImageTemplatePreparation *ImageTemplatePreparationConfig `yaml:"image_template_preparation,omitempty" json:"image_template_preparation,omitempty"`
 	// ImageTemplateCatalogs contains host-owned, tenant-scoped idle image
 	// snapshots produced by scripts/image-template/prepare.py.
 	ImageTemplateCatalogs []string `yaml:"image_template_catalogs,omitempty" json:"image_template_catalogs,omitempty"`

@@ -87,3 +87,78 @@ Keep small durable instance-state files on a suitable persistent filesystem. A
 loopback filesystem adds another synchronization layer; measure file and directory
 fsync latency before attributing that time to restore processing. Never remove the
 state publication barrier or use volatile storage to improve benchmark latency.
+
+## On-demand product preparation
+
+Enable `image_template_preparation` in the conductor configuration to block the
+first eligible image-create request until an idle template is durable and its
+first restore has passed validation. Concurrent requests for the same owner,
+image and preparation command join the same publication lock. This is product
+admission, not a benchmark hook. Custom initialization requests retain their
+original cold-create semantics; a preparation seed cannot recursively prepare
+itself.
+
+```json
+{
+  "image_template_preparation": {
+    "directory": "/srv/fork2/on-demand-templates",
+    "command": [
+      "/usr/bin/python3", "/opt/fork2/image-template/on_demand.py",
+      "--api", "http://127.0.0.1:18080",
+      "--proxy", "http://127.0.0.1:18081",
+      "--read-budget", "536870912"
+    ]
+  }
+}
+```
+
+Use the actual private API/proxy addresses and install `prepare.py` alongside
+`on_demand.py`, with the E2B Python SDK available to that interpreter. The command
+is operator-owned and invoked without a shell. Credentials are passed on stdin,
+not argv; credential/catalog files stay in an owner-only directory. Changing
+command arguments changes the catalog key. After changing guest/kernel or other
+preparation inputs, use a new directory or command policy revision so that a
+stale template is not selected. Invalid catalogs fail validation rather than
+silently claiming preparation succeeded.
+
+The example explicitly retains the historical generic 512 MiB file-reading
+limit. It does not start the guest Python interpreter. Set `--read-budget 0` for
+no guest file-content warming; do not compare the two policies as identical
+starts. The helper defaults to zero, not hidden language-specific preparation.
+Checkpoint persistence follows the product checkpoint configuration.
+
+Configure the sandboxer/shared controller and runners consistently:
+
+```text
+KUASAR_TEMPLATE_MEMORY_CACHE=1
+KUASAR_TEMPLATE_MEMORY_CACHE_DIR=/srv/fork2/template-ram
+KUASAR_TEMPLATE_CACHE_DEMAND_PREPARE=1
+KUASAR_TEMPLATE_MEMORY_BUDGET_BYTES=536870912
+```
+
+The budget covers managed expanded template RAM backing, charged by allocated
+bytes including nonresident pages, across the cache directory. It is NOT a cap
+on total host memory, guest private RAM, encrypted-source page cache or service
+PSS. Default without the budget setting remains 1 GiB; zero disables admission.
+Use an empty isolated cache when first enabling or reducing the budget; do not
+change budgets inconsistently between processes sharing a directory.
+
+On a miss, an eligible base template is prepared synchronously before restore
+continues. Snapshot restores also prepare their authenticated shared parent on
+a miss; they do not allocate one full prepared RAM copy per child snapshot.
+Admission evicts the least-used eligible backing, breaking ties by earliest
+admission time. Active leases/hard links are never evicted. Counts are cache
+borrows, including parent reuse, not a count of external HTTP requests. Usage
+metadata survives ordinary process restart but is disposable, not a security
+receipt. Preparation-only accesses do not count as demand use.
+
+If a backing exceeds the budget or all candidates are live, normal authenticated
+paging remains available without exceeding the admission budget. Thus one warmup
+does not guarantee all 50 subsequent runs are hits under an undersized budget.
+Report first-request preparation separately and check actual cache-hit logs.
+Durable snapshots are not deleted by cache eviction.
+
+This local policy is deliberately annotated in the code: a separate management
+service should ultimately own template lifecycle, budget allocation and eviction
+across nodes/workers. No existing service is automatically reconfigured by this
+code change.

@@ -43,7 +43,7 @@ func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sa
 		return nil, api.ErrNotAllowed
 	}
 	markCreate("authenticate")
-	req, err = o.selectImageTemplate(req)
+	req, err = o.selectImageTemplateContext(ctx, req)
 	if err != nil {
 		return nil, err
 	}

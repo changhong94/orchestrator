@@ -1202,6 +1202,14 @@ func (o *Orchestrator) Get(ctx context.Context, id, apiKey string) (*types.Sandb
 	if err != nil {
 		return nil, err
 	}
+	// A volatile ready entry is usable only for the same still-owned Starting
+	// row; authorization below remains mandatory. Deletes cannot race this
+	// transition because the launch worker retains the lifecycle fence.
+	if sb != nil && sb.State == types.StateStarting {
+		if live := o.lookup(sb.ID); live != nil && live.State == types.StateRunning && live.RunID == sb.RunID && live.CreatedUnix == sb.CreatedUnix && live.APISecret == sb.APISecret {
+			sb = cloneSandbox(live)
+		}
+	}
 	if !ownsSandbox(sb, apiKey) {
 		return nil, api.ErrNotFound
 	}
@@ -2876,6 +2884,21 @@ func (o *Orchestrator) ReconcileSandboxes(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	remainingInterrupted := interrupted[:0]
+	for _, sb := range interrupted {
+		recovered := false
+		if sb.RunID != "" && sb.DeadRunID != sb.RunID && alive[sb.RunID] {
+			var err error
+			recovered, err = o.recoverAsyncStarting(ctx, sb)
+			if err != nil {
+				return err
+			}
+		}
+		if !recovered {
+			remainingInterrupted = append(remainingInterrupted, sb)
+		}
+	}
+	interrupted = remainingInterrupted
 	if err := o.st.RangeByState(ctx, types.StateRunning, func(sb *types.Sandbox) error {
 		if sb.RunID != "" {
 			knownRuns[sb.RunID] = true

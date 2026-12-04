@@ -703,6 +703,12 @@ func newAsyncConnectTestOrchestrator(t *testing.T, cfg *config.Config, lc *count
 
 func newAsyncConnectTestOrchestratorWithLogger(t *testing.T, cfg *config.Config, lc *countingLauncher, logger *slog.Logger) (*Orchestrator, context.Context) {
 	t.Helper()
+	// This fake launcher models asynchronous API acceptance/readiness only;
+	// it does not run a controller owning ctl.sock. Keep its metadata commits
+	// synchronous explicitly instead of depending on the production default.
+	// Same-boot async durability requires a real peer and is covered separately
+	// by startup witness tests and the real-guest recovery tests.
+	t.Setenv("KUASAR_ASYNC_STARTUP_DURABILITY", "0")
 	dir := shortOrchestratorTestDir(t)
 	if cfg.Paths.RunRoot == "" {
 		cfg.Paths.RunRoot = filepath.Join(dir, "run")
