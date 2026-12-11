@@ -66,7 +66,7 @@ func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sa
 		return nil, err
 	}
 	poolNetworkCompatible := reflect.DeepEqual(poolSpec.Network, sandboxcfg.NetworkSpec{})
-	restorePoolCompatible := tmpl.Kind == types.KindSnp && o.cfg.Sandbox.PrivateRAMFork && poolSpec.Restore.ForkIdentity && reflect.DeepEqual(poolSpec.Resource, sandboxcfg.ResourcePatch{})
+	restorePoolCompatible := preparedSnapshotCreateCompatible(o.cfg.Sandbox.PrivateRAMFork, tmpl, poolSpec)
 	// A prepared VM already has its immutable runtime identity. Choose it before
 	// fresh admission, then durably transfer the network lease before assignment.
 	if poolNetworkCompatible && o.runnerPool != nil && identity.ID == "" && identity.StableID == "" && (tmpl.Kind == types.KindSbx || tmpl.Kind == types.KindImg || restorePoolCompatible) && tmpl.Profile == types.ProfileE2B && o.extensionSandboxHook == nil && len(req.Workspaces) == 0 {
@@ -141,6 +141,15 @@ func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sa
 	}
 	o.logLaunchPhase(attempt, accepted, "admission_duration", time.Since(admissionStarted))
 	return cloneSandbox(accepted), nil
+}
+
+// A new snapshot instance already receives mandatory --fork-identity in
+// sandboxFinalLaunchSpec, independently of caller metadata. Pool eligibility
+// must use that same create semantic, rather than requiring an opt-in flag.
+// This only selects an empty holder: authenticated artifact admission, exact
+// resource/provider validation, owner transfer and the guest ACK still follow.
+func preparedSnapshotCreateCompatible(privateRAM bool, tmpl types.TemplateID, spec sandboxcfg.SandboxSpec) bool {
+	return privateRAM && tmpl.Kind == types.KindSnp && reflect.DeepEqual(spec.Resource, sandboxcfg.ResourcePatch{})
 }
 
 // normalizeSandboxCreateDefinition retains the direct API's template aliases

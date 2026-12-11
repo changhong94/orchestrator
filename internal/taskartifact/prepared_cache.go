@@ -56,10 +56,21 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	if spec.SnapshotRuntime == "" {
 		return prepareUncached(ctx, spec)
 	}
-	return prepareCached(ctx, spec)
+	// A first-use snapshot needs one authenticated read, not a reusable cache
+	// publication. Existing entries may still be used after all authority and
+	// file-version checks. Cache construction belongs to explicit preparation.
+	return prepareWithCache(ctx, spec, false)
 }
 func prepareCached(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result, error) {
+	return prepareWithCache(ctx, spec, true)
+}
+func prepareWithCache(ctx context.Context, spec configsock.ArtifactPrepareSpec, publish bool) (result *Result, retErr error) {
 	started := time.Now()
+	defer func() {
+		if result != nil {
+			result.PrepareDuration = time.Since(started)
+		}
+	}()
 	access, err := preparedCacheForContext(ctx, spec)
 	if err != nil || access == nil {
 		return prepareUncached(ctx, spec)
@@ -70,9 +81,12 @@ func prepareCached(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*R
 		log.Printf("prepared artifact cache hit duration=%s", result.PrepareDuration)
 		return result, nil
 	}
-	result, err := prepareUncached(ctx, spec)
+	result, err = prepareUncached(ctx, spec)
 	if err != nil {
 		return nil, err
+	}
+	if !publish {
+		return result, nil
 	}
 	// This is preparation-only work. A second validated read bracketed by file
 	// stamps prevents publishing metadata from a concurrently replaced carrier.
@@ -104,7 +118,7 @@ func preparedCacheForContext(ctx context.Context, spec configsock.ArtifactPrepar
 	if dir == "" || !filepath.IsAbs(dir) || spec.RootSourceKind != string(types.ResumeSourceSnapshot) || spec.LaunchMode != string(types.LaunchMemory) || spec.ReadSourceImageConfig || spec.PreflightImageBundle || len(spec.SBXCreateWorkspaces) != 0 || len(spec.SBXCreateMounts) != 0 {
 		return nil, nil
 	}
-	cfg, err := instanceenv.ManifestConfig(ctx, spec.ManifestConfig)
+	cfg, err := claimManifestConfig(ctx, spec.ManifestConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +127,7 @@ func preparedCacheForContext(ctx context.Context, spec configsock.ArtifactPrepar
 		return nil, err
 	}
 	defer clear(key[:])
+	claimMark(ctx, "customer_key")
 	// A named root is independent of the assigned instance's checkpoint directory.
 	// For this fast path all dependencies must also be independently qualified.
 	if rootRef, e := manifest.ParseRef(spec.RootRef); e == nil && rootRef.Location != "" {
@@ -128,6 +143,7 @@ func preparedCacheForContext(ctx context.Context, spec configsock.ArtifactPrepar
 	if err != nil {
 		return nil, err
 	}
+	claimMark(ctx, "identity_encode")
 	mac := hmac.New(sha256.New, key[:])
 	mac.Write([]byte("kuasar prepared artifact cache key v1"))
 	derived := mac.Sum(nil)
@@ -143,6 +159,7 @@ func preparedCacheForContext(ctx context.Context, spec configsock.ArtifactPrepar
 	mac.Reset()
 	mac.Write(normalized)
 	aad := mac.Sum(nil)
+	claimMark(ctx, "identity_authenticate")
 	return &preparedCacheAccess{filepath.Join(dir, hex.EncodeToString(aad)+".prepared"), aead, aad}, nil
 }
 func fileStamp(path string) (preparedFileStamp, error) {
@@ -157,6 +174,9 @@ func fileStamp(path string) (preparedFileStamp, error) {
 	return preparedFileStamp{uint64(s.Dev), s.Ino, s.Size, s.Mtim.Nano(), s.Ctim.Nano(), s.Mode}, nil
 }
 func preparedStamps(spec configsock.ArtifactPrepareSpec, result *Result) (map[string]preparedFileStamp, error) {
+	return preparedStampsContext(context.Background(), spec, result)
+}
+func preparedStampsContext(ctx context.Context, spec configsock.ArtifactPrepareSpec, result *Result) (map[string]preparedFileStamp, error) {
 	locations := rtconfig.RefLocations{}
 	for name, uri := range result.RefLocationURIs {
 		current, err := reflocation.Resolve(spec.RefLocationParent, name)
@@ -194,7 +214,9 @@ func preparedStamps(spec configsock.ArtifactPrepareSpec, result *Result) (map[st
 		if !local {
 			return nil, errors.New("remote preparation cache not supported")
 		}
+		claimMark(ctx, "path_validation")
 		st, err := fileStamp(path)
+		claimMark(ctx, "file_stat")
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +227,9 @@ func preparedStamps(spec configsock.ArtifactPrepareSpec, result *Result) (map[st
 		if err != nil || ref.Scheme != manifest.RefSchemeFile {
 			return nil, errors.New("runtime binding is not local")
 		}
+		claimMark(ctx, "runtime_path_validation")
 		st, err := fileStamp(ref.Path)
+		claimMark(ctx, "runtime_stat")
 		if err != nil {
 			return nil, err
 		}
@@ -258,20 +282,24 @@ func (a *preparedCacheAccess) load(ctx context.Context, spec configsock.Artifact
 
 func consumePreparedEntry(ctx context.Context, spec configsock.ArtifactPrepareSpec, e *preparedCacheEntry) (*Result, error) {
 	e.Result.cacheResolution = e.Resolution
-	current, err := preparedStamps(spec, &e.Result)
+	current, err := preparedStampsContext(ctx, spec, &e.Result)
+	claimMark(ctx, "versions_done")
 	if err != nil {
 		return nil, err
 	}
 	if !reflect.DeepEqual(current, e.Files) {
 		return nil, errors.New("prepared carrier changed")
 	}
+	claimMark(ctx, "versions_compare")
 	e.Resolution.RunID = spec.RunID
 	encoded, err := json.Marshal(e.Resolution)
 	if err != nil {
 		return nil, err
 	}
+	claimMark(ctx, "resolution_encode")
 	digest := sha256.Sum256(encoded)
 	e.Result.Summary.ResolutionDigest = hex.EncodeToString(digest[:])
+	claimMark(ctx, "resolution_hash")
 	e.Result.cacheResolution = e.Resolution
 	if err := ctx.Err(); err != nil {
 		return nil, err
