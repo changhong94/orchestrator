@@ -116,6 +116,8 @@ func (s *SlotMaterial) Claim(ctx context.Context, spec configsock.ArtifactPrepar
 		return nil, false, nil
 	}
 	started := time.Now()
+	ctx, finishTrace := startClaimTrace(ctx, spec.RunID)
+	defer finishTrace()
 	identitySpec := spec
 	if spec.RootSandboxRef != s.RootSandboxRef {
 		if spec.RootSandboxRef != s.Entry.Result.Summary.RootSource.SandboxRef {
@@ -123,7 +125,9 @@ func (s *SlotMaterial) Claim(ctx context.Context, spec configsock.ArtifactPrepar
 		}
 		identitySpec.RootSandboxRef = s.RootSandboxRef
 	}
+	claimMark(ctx, "request_identity")
 	access, err := preparedCacheForContext(ctx, identitySpec)
+	claimMark(ctx, "access_done")
 	if err != nil {
 		return nil, false, err
 	}
@@ -141,6 +145,7 @@ func (s *SlotMaterial) Claim(ctx context.Context, spec configsock.ArtifactPrepar
 	if s.Entry.Version != preparedCacheVersion {
 		return nil, false, errors.New("slot material version")
 	}
+	claimMark(ctx, "authority_compare")
 	result, err := consumePreparedEntry(ctx, spec, &s.Entry)
 	if err != nil {
 		return nil, false, err
