@@ -94,6 +94,13 @@ func launchTaskWithBootstrap(ctx context.Context, stopContext func(), socket, sa
 				prepared[0].materials = nil
 			}
 			if result == nil {
+				// A prepared execution slot may not contain this snapshot's
+				// metadata. Retain the request's authenticated readers for the
+				// shared in-process handoff too; otherwise the holder would open
+				// the same source again merely because sandboxID == runID.
+				if instanceenv.Shared(ctx) {
+					ctx = restore.RequestSourceRetention(ctx)
+				}
 				result, err = taskartifact.Prepare(ctx, spec)
 			}
 			if err == nil && result.RetainedSources == nil && spec.SnapshotRuntime != "" && len(prepared) > 0 && prepared[0] != nil && result.PreparedSource.Kind == types.ResumeSourceSnapshot && strings.HasPrefix(result.PreparedSource.Ref, "file://") {

@@ -56,10 +56,21 @@ func Prepare(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result,
 	if spec.SnapshotRuntime == "" {
 		return prepareUncached(ctx, spec)
 	}
-	return prepareCached(ctx, spec)
+	// A first-use snapshot needs one authenticated read, not a reusable cache
+	// publication. Existing entries may still be used after all authority and
+	// file-version checks. Cache construction belongs to explicit preparation.
+	return prepareWithCache(ctx, spec, false)
 }
 func prepareCached(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Result, error) {
+	return prepareWithCache(ctx, spec, true)
+}
+func prepareWithCache(ctx context.Context, spec configsock.ArtifactPrepareSpec, publish bool) (result *Result, retErr error) {
 	started := time.Now()
+	defer func() {
+		if result != nil {
+			result.PrepareDuration = time.Since(started)
+		}
+	}()
 	access, err := preparedCacheForContext(ctx, spec)
 	if err != nil || access == nil {
 		return prepareUncached(ctx, spec)
@@ -70,9 +81,12 @@ func prepareCached(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*R
 		log.Printf("prepared artifact cache hit duration=%s", result.PrepareDuration)
 		return result, nil
 	}
-	result, err := prepareUncached(ctx, spec)
+	result, err = prepareUncached(ctx, spec)
 	if err != nil {
 		return nil, err
+	}
+	if !publish {
+		return result, nil
 	}
 	// This is preparation-only work. A second validated read bracketed by file
 	// stamps prevents publishing metadata from a concurrently replaced carrier.
@@ -157,6 +171,9 @@ func fileStamp(path string) (preparedFileStamp, error) {
 	return preparedFileStamp{uint64(s.Dev), s.Ino, s.Size, s.Mtim.Nano(), s.Ctim.Nano(), s.Mode}, nil
 }
 func preparedStamps(spec configsock.ArtifactPrepareSpec, result *Result) (map[string]preparedFileStamp, error) {
+	return preparedStampsContext(context.Background(), spec, result)
+}
+func preparedStampsContext(ctx context.Context, spec configsock.ArtifactPrepareSpec, result *Result) (map[string]preparedFileStamp, error) {
 	locations := rtconfig.RefLocations{}
 	for name, uri := range result.RefLocationURIs {
 		current, err := reflocation.Resolve(spec.RefLocationParent, name)
@@ -258,7 +275,7 @@ func (a *preparedCacheAccess) load(ctx context.Context, spec configsock.Artifact
 
 func consumePreparedEntry(ctx context.Context, spec configsock.ArtifactPrepareSpec, e *preparedCacheEntry) (*Result, error) {
 	e.Result.cacheResolution = e.Resolution
-	current, err := preparedStamps(spec, &e.Result)
+	current, err := preparedStampsContext(ctx, spec, &e.Result)
 	if err != nil {
 		return nil, err
 	}

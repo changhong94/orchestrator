@@ -63,7 +63,15 @@ func PrepareSlot(ctx context.Context, spec configsock.ArtifactPrepareSpec) (*Res
 		}
 	}
 	// Keep the original cold/missing/invalid-cache behavior and its validation.
-	result, err := Prepare(ctx, spec)
+	// Explicit preparation may build the authenticated cache. Request-time
+	// Prepare intentionally never constructs one on a first-use target.
+	var result *Result
+	var err error
+	if spec.SnapshotRuntime != "" {
+		result, err = prepareCached(ctx, spec)
+	} else {
+		result, err = Prepare(ctx, spec)
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
