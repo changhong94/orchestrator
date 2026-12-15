@@ -50,6 +50,8 @@ func (l *placementTestLauncher) Stop(ctx context.Context, unit string) error {
 }
 
 func TestResourcePoolArtifactPreparationMovesBeforeFinalLaunch(t *testing.T) {
+	// The simulated runner emits readiness events but owns no ctl.sock.
+	t.Setenv("KUASAR_ASYNC_STARTUP_DURABILITY", "0")
 	cfg := buildNetworkTestConfig()
 	root := shortOrchestratorTestDir(t)
 	cfg.Paths.RunRoot, cfg.Paths.BaseRoot = filepath.Join(root, "run"), filepath.Join(root, "base")

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -119,7 +120,9 @@ type runIndex struct {
 	preparationStarts  map[string]time.Time
 	preparationHistory map[string][]nodectl.PreparationTiming
 	mu                 sync.Mutex
-	retireMu           sync.Mutex // never hold mu while calling the resource controller
+	registerMu         sync.Mutex // serialize capacity check + durable registration
+	lifecycleMu        sync.Mutex
+	lifecycleLocks     map[string]*runLifecycleLock
 	waiting            map[string]*runPool
 	units              map[string]string
 	owners             map[string]*runPool
@@ -136,17 +139,30 @@ func (r *runIndex) register(runID string, p *runPool) error {
 	if r == nil {
 		return nil
 	}
-	// Serialize durable registration and retirement, but never hold the
-	// lookup mutex across a FULL SQLite commit. An uncommitted slot is absent
-	// from every routing index and cannot be assigned or started.
-	r.retireMu.Lock()
-	defer r.retireMu.Unlock()
+	// Serialize new registrations for the capacity check, but do not wait for
+	// unrelated run retirement. Retiring runs remain charged until erase commits.
+	// A new run is neither visible nor startable before its durable commit.
+	traceStart = time.Now()
+	r.registerMu.Lock()
+	defer r.registerMu.Unlock()
+	unlockRun := r.lockLifecycle(runID)
+	traceLocked := time.Now()
+	defer func() {
+		unlockRun()
+		if os.Getenv("KUASAR_POOL_TRACE") == "1" {
+			fmt.Fprintf(os.Stderr, "REFILL_LOCK run=%s wait_us=%d hold_us=%d end_ns=%d\n", runID, traceLocked.Sub(traceStart).Microseconds(), time.Since(traceLocked).Microseconds(), time.Now().UnixNano())
+		}
+	}()
 	r.mu.Lock()
 	if r.waiting == nil {
 		r.waiting = make(map[string]*runPool)
 	}
 	if r.units == nil {
 		r.units = make(map[string]string)
+	}
+	if _, exists := r.metadata[runID]; exists {
+		r.mu.Unlock()
+		return fmt.Errorf("run %s is already registered", runID)
 	}
 	if p.capacity != nil && r.countLocked(p) >= *p.capacity {
 		r.mu.Unlock()
@@ -251,8 +267,15 @@ func (r *runIndex) forget(runID string) error {
 	if r == nil {
 		return nil
 	}
-	r.retireMu.Lock()
-	defer r.retireMu.Unlock()
+	traceStart := time.Now()
+	unlockRun := r.lockLifecycle(runID)
+	traceLocked := time.Now()
+	defer func() {
+		unlockRun()
+		if os.Getenv("KUASAR_POOL_TRACE") == "1" {
+			fmt.Fprintf(os.Stderr, "REFILL_LOCK run=%s wait_us=%d hold_us=%d end_ns=%d\n", runID, traceLocked.Sub(traceStart).Microseconds(), time.Since(traceLocked).Microseconds(), time.Now().UnixNano())
+		}
+	}()
 	r.mu.Lock()
 	m, recorded := r.metadata[runID]
 	r.mu.Unlock()

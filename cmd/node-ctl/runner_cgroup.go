@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,10 +19,25 @@ const (
 )
 
 func prepareRunnerCgroup(runID string) (*os.File, error) {
-	return prepareTaskCgroupAt(
-		hostCgroupRoot,
-		runID,
-		"/sandbox.slice/sandbox-runner.slice",
+	parent := "/sandbox.slice/sandbox-runner.slice"
+	if n := os.Getenv("KUASAR_DELEGATED_INSTANCE"); n != "" {
+		if !regexp.MustCompile("^[a-z][a-z0-9]{0,31}$").MatchString(n) {
+			return nil, fmt.Errorf("invalid instance")
+		}
+		parent += "/" + n + "-shared.service"
+		// A delegated launcher must place us atomically, under this instance's
+		// exact lease, before registration can pass a VM cgroup descriptor.
+		self, err := os.ReadFile(selfCgroupFile)
+		if err != nil {
+			return nil, err
+		}
+		rel, err := unifiedCgroupPath(self)
+		if err != nil || rel != parent+"/"+n+"d-runner@"+runID+".service/ctl" {
+			return nil, fmt.Errorf("unexpected delegated lease identity")
+		}
+
+	}
+	return prepareTaskCgroupAt(hostCgroupRoot, runID, parent,
 		func() ([]byte, error) { return os.ReadFile(selfCgroupFile) },
 		func(path string) error { return writeExistingFile(path, strconv.Itoa(os.Getpid())) },
 		validateCgroup2FD,

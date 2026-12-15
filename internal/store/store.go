@@ -492,6 +492,9 @@ var (
 	// ErrSandboxExecutionOwnership means a sandbox result or replay does not match
 	// the row's current exact RunID owner.
 	ErrSandboxExecutionOwnership = errors.New("store: sandbox execution ownership changed")
+	// ErrDeletingRunExited distinguishes a clean stop from a stale owner.
+	// No result was committed. Only the delete finalizer may clean up this run.
+	ErrDeletingRunExited = fmt.Errorf("deleting run stopped: %w", ErrSandboxExecutionOwnership)
 
 	// ErrSandboxResultConflict means a different result was already accepted for
 	// the same sandbox row. The existing result is retained.
@@ -1263,6 +1266,13 @@ func (s *Store) AcceptSandboxExecutionResult(ctx context.Context, id, runID stri
 			return false, nil
 		}
 		return false, ErrSandboxResultConflict
+	}
+	// Observe the exact owner and state in this transaction. Do not turn a
+	// successful stop into another cleanup job or acknowledge a stale report.
+	if currentRunID == runID && state == string(types.StateDeleting) &&
+		result.Stage == types.SandboxResultRun && result.ExitCode != nil && *result.ExitCode == 0 &&
+		result.Signal == "" && result.Error == "" {
+		return false, ErrDeletingRunExited
 	}
 	if currentRunID != runID || (state != string(types.StateStarting) && state != string(types.StateRunning) && state != string(types.StatePausing) && state != string(types.StatePaused)) {
 		return false, ErrSandboxExecutionOwnership

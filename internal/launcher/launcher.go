@@ -34,39 +34,60 @@ type Launcher interface {
 }
 
 // Systemd is the systemd-D-Bus Launcher.
-type Systemd struct{ conn *dbus.Conn }
+type Systemd struct {
+	delegated *delegatedRuns
+	conn      *dbus.Conn
+	jobs      *systemdJobs
+}
 
 // NewSystemd connects to the system bus' systemd manager.
 func NewSystemd(ctx context.Context) (*Systemd, error) {
+	runs, err := openRuns()
+	if err != nil {
+		return nil, err
+	}
 	conn, err := dbus.NewSystemdConnectionContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("launcher: connect systemd: %w", err)
 	}
-	return &Systemd{conn: conn}, nil
+	jobs, err := newSystemdJobs(ctx)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("launcher: connect job channel: %w", err)
+	}
+	return &Systemd{delegated: runs, conn: conn, jobs: jobs}, nil
 }
 
 func (s *Systemd) Close() error {
+	s.jobs.close()
 	s.conn.Close()
 	return nil
 }
 
 func (s *Systemd) Start(ctx context.Context, unit string) error {
-	ch := make(chan string, 1)
-	if _, err := s.conn.StartUnitContext(ctx, unit, "replace", ch); err != nil {
-		return fmt.Errorf("launcher: start %s: %w", unit, err)
+	if s.delegated.handles(unit) {
+		return s.delegated.start(ctx, unit)
 	}
-	return waitJob(ctx, unit, "start", ch)
+
+	return s.jobs.run(ctx, unit, "start", "StartUnit")
 }
 
 func (s *Systemd) Stop(ctx context.Context, unit string) error {
-	ch := make(chan string, 1)
-	if _, err := s.conn.StopUnitContext(ctx, unit, "replace", ch); err != nil {
-		return fmt.Errorf("launcher: stop %s: %w", unit, err)
+	if s.delegated.handles(unit) {
+		return s.delegated.stop(ctx, unit)
 	}
-	return waitJob(ctx, unit, "stop", ch)
+
+	return s.jobs.run(ctx, unit, "stop", "StopUnit")
 }
 
 func (s *Systemd) ResetFailed(ctx context.Context, unit string) error {
+	if s.delegated.handles(unit) {
+		if !s.delegated.valid(unit) {
+			return fmt.Errorf("invalid delegated unit")
+		}
+		return nil
+	}
+
 	// Best-effort: a non-failed unit returns an error we ignore.
 	_ = s.conn.ResetFailedUnitContext(ctx, unit)
 	return nil
@@ -80,6 +101,10 @@ func (s *Systemd) Reload(ctx context.Context) error {
 }
 
 func (s *Systemd) List(ctx context.Context, pattern string) ([]Unit, error) {
+	if s.delegated.handles(pattern) {
+		return s.delegated.list(ctx, pattern)
+	}
+
 	states := []string{"active", "activating", "reloading", "failed", "deactivating"}
 	us, err := s.conn.ListUnitsByPatternsContext(ctx, states, []string{pattern})
 	if err != nil {

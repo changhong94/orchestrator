@@ -180,3 +180,33 @@ func TestGetSandboxIDByCurrentRunIDIncludesOnlyCurrentOwners(t *testing.T) {
 		t.Fatalf("dead current run lookup = %q, %t, %v", got, found, err)
 	}
 }
+
+func TestDeletingRunOnlyAcknowledgesExactCleanStop(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	sb := sandboxInsertFixture("deleting-result", 0)
+	sb.State = types.StateDeleting
+	sb.LaunchMode = ""
+	sb.ResumeSource = types.ResumeSource{}
+	sb.RunID = "run-deleting"
+	if err := st.InsertSandbox(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	clean := sandboxRunResult(sb.ID, sb.RunID, 0)
+	for i := 0; i < 2; i++ {
+		if inserted, err := st.AcceptSandboxExecutionResult(ctx, sb.ID, sb.RunID, clean); inserted || err != ErrDeletingRunExited {
+			t.Fatalf("clean stop %t %v", inserted, err)
+		}
+	}
+	bad := clean
+	bad.Error = "shutdown failed"
+	for _, r := range []types.SandboxExecutionResult{bad, sandboxRunResult(sb.ID, sb.RunID, 1), sandboxRunResult(sb.ID, "wrong", 0), sandboxRunResult("missing", sb.RunID, 0)} {
+		if inserted, err := st.AcceptSandboxExecutionResult(ctx, r.SID, r.RunID, r); inserted || err == nil || errors.Is(err, ErrDeletingRunExited) {
+			t.Fatalf("unexpected ack: %+v %v", r, err)
+		}
+	}
+	var state, run, accepted string
+	if err := st.db.QueryRow("SELECT state,run_id,sandbox_result_run_id FROM sandboxes WHERE id=?", sb.ID).Scan(&state, &run, &accepted); err != nil || state != string(types.StateDeleting) || run != sb.RunID || accepted != "" {
+		t.Fatalf("changed delete ownership: %q %q %q %v", state, run, accepted, err)
+	}
+}

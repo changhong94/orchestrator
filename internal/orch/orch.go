@@ -101,6 +101,7 @@ type Orchestrator struct {
 	deleteActive        map[string]struct{} // deleting sandbox id -> live retrying finalizer
 	pausedCleanupMu     sync.Mutex
 	pausedCleanupActive map[string]struct{} // paused sandbox id -> live retrying ownership cleanup
+	sessionGates        keyedLockGroup
 	runSessionsMu       sync.Mutex
 	runSessionsNext     uint64
 	runSessions         map[runSessionKey]*runSessionGeneration
@@ -148,13 +149,14 @@ type Orchestrator struct {
 	// and Build detach -> ownership-clear/final-delete sequences. A detached but
 	// still-persisted port blocks allocation so a retry cannot detach a reused
 	// connector slot.
-	networkAllocationMu           sync.Mutex
+	networkAllocationMu           sync.RWMutex
+	networkGenerationMu           sync.Mutex
 	detachedPortsPending          map[string]struct{}
 	networkGenerationBitsResolved bool
 	networkGenerationBits         uint8
 	networkAttachmentSequence     uint64
 
-	preparedVMMu   sync.Mutex
+	preparedVMMu   keyedLockGroup
 	runnerPool     *runPools
 	builderRunPool *runPools
 	runs           runIndex
@@ -281,6 +283,22 @@ func NewResolved(cfg *config.Config, st *store.Store, lc launcher.Launcher, vs v
 				}
 			}
 			if err := o.releasePreparedVM(context.Background(), m.RunID); err != nil {
+				return err
+			}
+			// Never retire the registration lock while its exact unit is live.
+			pidfile := nodepath.RunnerPID(o.cfg.Paths.RunRoot, m.RunID)
+			if _, err := os.Lstat(pidfile); err == nil {
+				active, err := o.sandboxUnitActive(context.Background(), m.Unit)
+				if err != nil {
+					return err
+				}
+				if active {
+					return fmt.Errorf("retired runner %s remains active", m.Unit)
+				}
+				if err := removeRetiredRunPID(o.cfg.Paths.RunRoot, m.RunID); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(err) {
 				return err
 			}
 			return st.DeleteRunPoolOwnership(context.Background(), m.RunID)
@@ -2393,8 +2411,15 @@ func (o *Orchestrator) attachNetwork(ctx context.Context, network sandboxcfg.Net
 	if err != nil {
 		return nil, fmt.Errorf("orch: inner_ip %q: %w", network.InnerIP, err)
 	}
-	o.networkAllocationMu.Lock()
-	defer o.networkAllocationMu.Unlock()
+	// Only the persistent provider reserves distinct free slots atomically.
+	// Release, recovery and durable ownership clearance retain exclusive access.
+	if v, ok := o.vs.(interface{ ConcurrentAttach() bool }); ok && v.ConcurrentAttach() {
+		o.networkAllocationMu.RLock()
+		defer o.networkAllocationMu.RUnlock()
+	} else {
+		o.networkAllocationMu.Lock()
+		defer o.networkAllocationMu.Unlock()
+	}
 	if len(o.detachedPortsPending) != 0 {
 		return nil, fmt.Errorf("orch: network allocation blocked while detached ownership awaits durable cleanup")
 	}
@@ -2420,6 +2445,8 @@ type vsGenerationBitsProvider interface {
 // restart may restart the sequence; correctness still depends only on whether
 // the same (slot,generation) is reused while stale network state survives.
 func (o *Orchestrator) nextNetworkAttachmentGeneration(ctx context.Context) (uint32, error) {
+	o.networkGenerationMu.Lock()
+	defer o.networkGenerationMu.Unlock()
 	if !o.networkGenerationBitsResolved {
 		provider, ok := o.vs.(vsGenerationBitsProvider)
 		if ok {

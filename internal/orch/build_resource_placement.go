@@ -30,8 +30,8 @@ func buildPlacementCapacity(p *pendingBuild) (nodectl.Resources, error) {
 }
 
 func (o *Orchestrator) saveRunOwnership(ctx context.Context, m store.RunPoolOwnership) error {
-	o.runs.retireMu.Lock()
-	defer o.runs.retireMu.Unlock()
+	unlock := o.runs.lockLifecycle(m.RunID)
+	defer unlock()
 	o.runs.mu.Lock()
 	defer o.runs.mu.Unlock()
 	if _, exists := o.runs.metadata[m.RunID]; !exists {

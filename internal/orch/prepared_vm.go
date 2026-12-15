@@ -52,9 +52,11 @@ func (o *Orchestrator) PreparedRuntimeFor(ctx context.Context, runID string) (re
 		return nil, err
 	}
 	trace("catalog")
-	o.preparedVMMu.Lock()
+	// Serialize lease creation and retirement for this run. Global
+	// network decisions remain under networkAllocationMu.
+	unlockPrepared := o.preparedVMMu.Lock(runID)
 	trace("lock_wait")
-	defer o.preparedVMMu.Unlock()
+	defer unlockPrepared()
 	if lease, err := o.st.GetPreparedVM(ctx, runID); err != nil {
 		return nil, err
 	} else if lease != nil {
@@ -158,8 +160,10 @@ func preparedWritableCapacity(ref string) (int64, error) {
 // Called only by the exact runner retirement path, after Stop has fenced CH.
 // Failed detach keeps both durable records and capacity for the existing retry.
 func (o *Orchestrator) releasePreparedVM(ctx context.Context, runID string) error {
-	o.preparedVMMu.Lock()
-	defer o.preparedVMMu.Unlock()
+	// Serialize lease creation and retirement for this run. Global
+	// network decisions remain under networkAllocationMu.
+	unlockPrepared := o.preparedVMMu.Lock(runID)
+	defer unlockPrepared()
 	lease, err := o.st.GetPreparedVM(ctx, runID)
 	if err != nil || lease == nil {
 		return err

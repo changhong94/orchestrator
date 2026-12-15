@@ -27,8 +27,7 @@ func (o *Orchestrator) RegisterRunSession(ctx context.Context, kind, runID strin
 		return nil, false, nil
 	}
 	key := runSessionKey{kind: kind, runID: runID}
-	o.runSessionsMu.Lock()
-	defer o.runSessionsMu.Unlock()
+	defer o.sessionGates.Lock(runID)()
 	// Admission and idle retirement share this lock. Revalidate ownership while
 	// holding it so a reconnect that raced with retirement cannot register from
 	// a stale pre-retirement run-index observation.
@@ -36,6 +35,8 @@ func (o *Orchestrator) RegisterRunSession(ctx context.Context, kind, runID strin
 	if err != nil || !known {
 		return nil, known, err
 	}
+	o.runSessionsMu.Lock()
+	defer o.runSessionsMu.Unlock()
 	o.runSessionsNext++
 	session := &runSessionGeneration{owner: o, key: key, gen: o.runSessionsNext}
 	if o.runSessions == nil {
@@ -73,14 +74,17 @@ func (s *runSessionGeneration) Close(shutdown bool) {
 }
 
 func (o *Orchestrator) closeRunSession(key runSessionKey, gen uint64, shutdown bool) {
+	release := o.sessionGates.Lock(key.runID)
 	o.runSessionsMu.Lock()
 	current := o.runSessions[key]
 	if current == nil || current.gen != gen {
 		o.runSessionsMu.Unlock()
+		release()
 		return
 	}
 	delete(o.runSessions, key)
 	o.runSessionsMu.Unlock()
+	release()
 	if shutdown {
 		return
 	}
@@ -417,18 +421,20 @@ func (o *Orchestrator) retireUnassignedRun(kind, runID string, disconnectedGen u
 		// through the pool's retirement linearization point: an already-active
 		// successor vetoes retirement; otherwise keep registration fenced until
 		// the idle waiter has been removed and its run index forgotten.
+		release := o.sessionGates.Lock(runID)
 		o.runSessionsMu.Lock()
 		current := o.runSessions[runSessionKey{kind: kind, runID: runID}]
+		o.runSessionsMu.Unlock()
 		if current != nil && current.gen > disconnectedGen {
-			o.runSessionsMu.Unlock()
+			release()
 			return false, nil
 		}
 		assigned, err := o.runSessionDurableAssigned(checkCtx, kind, runID)
 		if err != nil || assigned {
-			o.runSessionsMu.Unlock()
+			release()
 			return false, err
 		}
-		releaseSessionFence = o.runSessionsMu.Unlock
+		releaseSessionFence = release
 		return true, nil
 	})
 	if releaseSessionFence != nil {
@@ -463,9 +469,13 @@ func (o *Orchestrator) runSessionDurableAssigned(ctx context.Context, kind, runI
 }
 
 func (o *Orchestrator) acquireRunSessionAssignmentFence(kind, runID string) (bool, func()) {
+	// Hold only this run across durable admission. Unrelated sessions can
+	// register or disconnect while storage is busy.
+	release := o.sessionGates.Lock(runID)
 	o.runSessionsMu.Lock()
 	active := o.runSessions[runSessionKey{kind: kind, runID: runID}] != nil || o.allowLegacyAssignmentWithoutRunSession
-	return active, o.runSessionsMu.Unlock
+	o.runSessionsMu.Unlock()
+	return active, release
 }
 
 func (o *Orchestrator) runSessionActive(kind, runID string) bool {

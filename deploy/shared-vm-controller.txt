@@ -92,3 +92,72 @@ run-sandbox CLI. Keep the full node-runner build artifact in the deployment
 archive for switching back to per-process mode. This avoids caching an unused
 full bootstrap in the shared-only runtime; it does not remove the legacy source
 or build target. Count all deployed executable cache pages in memory comparison.
+
+Prepared restore concurrency (shared controller service environment)
+-------------------------------------------------------------------
+Use the matching sandboxer when building node-vm-runner. Leave both
+KUASAR_RESTORE_WINDOW and KUASAR_CONSTRUCT_WINDOW unset to select a profile.
+
+  Default (unset or KUASAR_RESTORE_PROFILE=segmented)
+    Four activations per controller, including up to two constructing VMs.
+  Optional systemd service drop-in for sustained throughput
+    [Service]
+    Environment=KUASAR_RESTORE_PROFILE=high-throughput
+
+The latter allows five activations without a separate construction gate.
+It can increase admission latency and peak PSS. Check the complete workload.
+Neither setting changes the size of the ready pool or the CPU quota.
+The inner permit ends on vCPU resume. The outer one covers guest readiness
+and network release. Failures release held permits. The limits are read once
+per controller process. Invalid profiles fail prepared restores.
+For explicit tuning an outer override alone selects a single window (0
+disables it). An inner override of 0 disables just the construction gate.
+A nonzero inner limit must not exceed the outer limit. Maximum outer is 64.
+
+Optional dedicated shared service layout for both profiles
+----------------------------------------------------------
+Configure only on a new, idle deployment with matching node-ctl, runner,
+node-run-lease, sandbox-ctl digest and paired-open Cloud Hypervisor. Keep
+the existing credential, socket and resource policies. Do not convert live
+runner units. The standard non-delegated layout still supports both profiles.
+
+Example instance "dense" uses /run/dense/node.sock, /run/dense/runners,
+runner pool unit densed-runner@.service, 64 prepared slots, 8 preparers.
+The root-owned dense-shared.service requires unified cgroups and systemd
+DelegateSubgroup support. Its service settings are
+
+    [Service]
+    Slice=sandbox-runner.slice
+    Delegate=yes
+    DelegateSubgroup=ctl
+    KillMode=control-group
+    Environment=KUASAR_PAIRED_SERVICE=dense KUASAR_CONTROL_LEAVES=1
+    Environment=KUASAR_RESTORE_QUEUE=1 KUASAR_NETNS_SPAWN=1 KUASAR_SKIP_DOWN_WRITE=1
+    Environment=KUASAR_RESTORE_SHARE=1600 RESTO_PAIR_OPEN=1
+
+Use the queue settings with the prepared TAP FD provider. A pinned VM
+leaf must have the configured CPU weight. The temporary relative weight
+is restored and verified before publishing readiness. RESTO_PAIR_OPEN
+allows the VMM to connect the second distinct native raw export early.
+Each export still requires its own handshake.
+
+The conductor must start after the shared service and receive the runner
+environment above for registration (shared socket and embedded digest).
+Use a trusted root-owned executable and the same instance on both sides.
+
+    [Service]
+    Environment=KUASAR_DELEGATED_INSTANCE=dense KUASAR_DELEGATED_CONTROL_WEIGHT=10000
+    Environment=KUASAR_NATIVE_LEASE=1 KUASAR_NATIVE_RUN_PROXY=/usr/bin/node-run-lease
+    Environment=KUASAR_DELEGATED_REGISTER=/usr/bin/node-run-lease
+    Environment=KUASAR_PAIRED_CGROUP=1 KUASAR_CONTROL_LEAVES=1
+    Environment=KUASAR_PARALLEL_ATTACH=1 KUASAR_ASYNC_CLAIM=1
+    Environment=KUASAR_BURST_RESERVE=1 KUASAR_BUSY_RETRY=1
+
+Use fresh per-run lease and VM leaves under this service. No occupied
+leaf may be reused. Drain runs before changing the service layout.
+
+Operational note: one 64-client high-throughput replay observed a guest
+vsock CONNECT timeout before the restore request. An identical repeat
+completed successfully. The cause remains unresolved. Count such failures
+in workload results and monitor the activation-to-Ready interval as well
+as API latency. Keep segmented as the default.

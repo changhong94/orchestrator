@@ -361,6 +361,8 @@ func TestReconcileCompletesPausedExactOwnershipCleanup(t *testing.T) {
 }
 
 func TestReconcileRetriesSnapshotColdResumeWithDurableLaunchMode(t *testing.T) {
+	// The simulated runner emits readiness events but owns no ctl.sock.
+	t.Setenv("KUASAR_ASYNC_STARTUP_DURABILITY", "0")
 	dir := shortOrchestratorTestDir(t)
 	box, err := secretbox.NewFromColonHex(strings.Repeat("0", 64))
 	if err != nil {

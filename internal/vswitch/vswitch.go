@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -410,4 +411,10 @@ func parseTapFDFields(toks []string) (map[string]string, error) {
 		fields[key] = val
 	}
 	return fields, nil
+}
+
+// ConcurrentAttach reports whether PREPARE reserves distinct slots via
+// the persistent switch's atomic allocation protocol.
+func (c *CLI) ConcurrentAttach() bool {
+	return c.tapFDSocket != "" && os.Getenv("KUASAR_PARALLEL_ATTACH") == "1"
 }

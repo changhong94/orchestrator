@@ -80,12 +80,24 @@ func (o *Orchestrator) startSandboxDeleteFinalizer(sid string) {
 	go func() {
 		defer finish()
 		delay := launchCleanupRetryMin
+		shortBusy := os.Getenv("KUASAR_BUSY_RETRY") == "1"
 		for {
 			if lifecycleCtx.Err() != nil {
 				o.abandonSandboxDeleteWorker(sid)
 				return
 			}
 			if err := o.finalizeSandboxDeleteOnce(lifecycleCtx, sid); err != nil {
+				// An unrelated fork can temporarily retain the lock until exec.
+				// Drop the lifecycle lock, reload ownership and re-acquire the grant.
+				// A genuine conflict returns to normal backoff after this one retry.
+				if shortBusy && errors.Is(err, errSourceOperationBusy) {
+					shortBusy = false
+					if !waitSandboxCleanupRetry(lifecycleCtx, 3*time.Millisecond) {
+						o.abandonSandboxDeleteWorker(sid)
+						return
+					}
+					continue
+				}
 				o.log.Error("sandbox delete cleanup incomplete; retrying",
 					"sid", sid, "retry_in", delay, "err", err)
 				if !waitSandboxCleanupRetry(lifecycleCtx, delay) {
@@ -232,6 +244,9 @@ func (o *Orchestrator) startSandboxResultCleanup(sid, runID string) {
 // lifecycle lock and source-operation grant through the final durable commit.
 // Starting rollback and paused old-run cleanup retain their separate semantics.
 func (o *Orchestrator) cleanupSandboxTerminalOwnership(ctx context.Context, sb *types.Sandbox) error {
+	traceAt := time.Now()
+	mark := func(stage string) { poolStage(sb.RunID, stage, traceAt); traceAt = time.Now() }
+	defer mark("cleanup_return")
 	if err := o.validateSandboxCleanupPaths(sb); err != nil {
 		return err
 	}
@@ -243,6 +258,7 @@ func (o *Orchestrator) cleanupSandboxTerminalOwnership(ctx context.Context, sb *
 			return err
 		}
 	}
+	mark("cleanup_fence")
 	if sb.VswitchPort != "" {
 		var err error
 		if sb.State == types.StateDeleting {
@@ -254,6 +270,7 @@ func (o *Orchestrator) cleanupSandboxTerminalOwnership(ctx context.Context, sb *
 			return err
 		}
 	}
+	mark("cleanup_network")
 	removeRunDir := o.removeSandboxRunDir
 	if removeRunDir == nil {
 		removeRunDir = os.RemoveAll
@@ -645,8 +662,11 @@ func sandboxHasLocalOwnership(sb *types.Sandbox) bool {
 
 // fenceSandboxRunner proves the exact unit can no longer execute before any
 // directory is removed. An already missing/inactive unit is an equivalent Stop
-// result, but ResetFailed and the final liveness readback remain mandatory.
+// result. Reset, liveness readback and kernel cgroup pruning remain mandatory.
 func (o *Orchestrator) fenceSandboxRunner(ctx context.Context, runID string) error {
+	traceAt := time.Now()
+	mark := func(stage string) { poolStage(runID, stage, traceAt); traceAt = time.Now() }
+	defer mark("fence_return")
 	unit, err := o.resolveRunUnit(ctx, runKindSandbox, runID)
 	if err != nil {
 		return err
@@ -656,6 +676,7 @@ func (o *Orchestrator) fenceSandboxRunner(ctx context.Context, runID string) err
 		// tree. Check the configured instances for this exact retained RunID.
 		return o.pruneSandboxCgroups(ctx, runID, "")
 	}
+	mark("fence_resolve")
 	if err := o.lc.Stop(ctx, unit); err != nil {
 		active, listErr := o.sandboxUnitActive(ctx, unit)
 		if listErr != nil {
@@ -665,9 +686,11 @@ func (o *Orchestrator) fenceSandboxRunner(ctx context.Context, runID string) err
 			return fmt.Errorf("stop %s: %w", unit, err)
 		}
 	}
+	mark("fence_stop")
 	if err := o.lc.ResetFailed(ctx, unit); err != nil {
 		return fmt.Errorf("reset %s: %w", unit, err)
 	}
+	mark("fence_reset")
 	active, err := o.sandboxUnitActive(ctx, unit)
 	if err != nil {
 		return err
@@ -675,6 +698,7 @@ func (o *Orchestrator) fenceSandboxRunner(ctx context.Context, runID string) err
 	if active {
 		return fmt.Errorf("sandbox runner unit %s remained active after stop/reset", unit)
 	}
+	mark("fence_list")
 	return o.pruneSandboxCgroups(ctx, runID, unit)
 }
 

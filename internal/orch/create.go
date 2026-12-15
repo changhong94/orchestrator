@@ -76,7 +76,9 @@ func (o *Orchestrator) Create(ctx context.Context, req api.CreateReq) (*types.Sa
 			var attempt *launchAttempt
 			claimCtx, cancel := context.WithTimeout(ctx, o.cfg.Units.PoolWaitDuration())
 			defer cancel()
+			queueStarted := time.Now()
 			_, _, err := pools.AssignNew(claimCtx, "", func(run string) (bool, func()) { return o.acquireRunSessionAssignmentFence(runKindSandbox, run) }, func(run string) (string, error) {
+				poolStage(run, "create_wait_slot", queueStarted)
 				var err error
 				markCreate("lease_selection")
 				commitStarted := time.Now()

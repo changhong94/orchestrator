@@ -258,6 +258,8 @@ func (stubVS) TapFD(port string) vswitch.TapFD      { return vswitch.TapFD{Exec:
 // lifecycle admission race: an asynchronous /connect resume and concurrent
 // joiners of that attempt must still launch once.
 func TestResumeRace_ConnectAndConcurrentAdmissionSingleLaunch(t *testing.T) {
+	// The simulated runner emits readiness events but owns no ctl.sock.
+	t.Setenv("KUASAR_ASYNC_STARTUP_DURABILITY", "0")
 	box, err := secretbox.NewFromColonHex(strings.Repeat("0", 64))
 	if err != nil {
 		t.Fatal(err)

@@ -223,7 +223,11 @@ func serveSharedRun(parent context.Context, c *net.UnixConn) {
 		return
 	}
 	link, e := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", cg.Fd()))
-	if e != nil || !strings.HasSuffix(link, "@"+req.RunID+".service/vmm") {
+	suffix := ".service/vmm"
+	if os.Getenv("KUASAR_PAIRED_SERVICE") != "" {
+		suffix = ".service"
+	}
+	if e != nil || !strings.HasSuffix(link, "@"+req.RunID+suffix) {
 		return
 	}
 	scoped, e := instanceenv.With(parent, req.Env)

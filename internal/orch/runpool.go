@@ -239,6 +239,18 @@ func (p *runPool) loop(ctx context.Context) {
 			stopControls = append(stopControls, req)
 			return
 		}
+		// A ready control worker can start the durably registered VM while
+		// the actor processes other requests. Never jump queued stops or
+		// starts, block the actor, or start a timeout before dispatch.
+		if p.preparedVM && p.prepareConcurrency > 1 && len(stopControls) == 0 && len(startControls) == 0 {
+			select {
+			case p.controlCh <- req:
+				starting[req.runID] = startingRun{started: time.Now()}
+				poolStage(req.runID, "control_sent_start", time.Now())
+				return
+			default:
+			}
+		}
 		startControls = append(startControls, req)
 	}
 	replyConsume := func(req *runConsumeReq, resp runConsumeResp) {
@@ -257,8 +269,20 @@ func (p *runPool) loop(ctx context.Context) {
 		req.resp <- resp
 	}
 
+	// A sustained burst needs continuous replenishment, but not a second
+	// full complement of idle VMs while the first is still active. This
+	// never evicts a runner. A quiet tick restores the configured reserve.
+	var lastDemand time.Time
+	burstReserve := p.size
+	if p.preparedVM && p.prepareConcurrency > 1 && os.Getenv("KUASAR_BURST_RESERVE") == "1" {
+		burstReserve = min(p.size, p.prepareConcurrency)
+	}
 	ensure := func() []string {
-		need := p.size + len(pending) - len(idle) - len(starting)
+		target := p.size
+		if burstReserve < p.size && time.Since(lastDemand) < 200*time.Millisecond {
+			target = burstReserve
+		}
+		need := target + len(pending) - len(idle) - len(starting)
 		if p.prepareConcurrency > 0 {
 			need = min(need, p.prepareConcurrency-len(starting))
 		}
@@ -355,6 +379,19 @@ func (p *runPool) loop(ctx context.Context) {
 		})
 	}
 
+	// Bound the number of claims in transit. Each worker owns exactly one
+	// waiter and consumer removed from the actor queues. Its session fence
+	// covers both the transaction and publication. Join before forgetting runs.
+	var commits chan string
+	inFlight := 0
+	if p.preparedVM && p.prepareConcurrency > 1 && os.Getenv("KUASAR_ASYNC_CLAIM") == "1" {
+		commits = make(chan string, 4)
+	}
+	defer func() {
+		for ; inFlight > 0; inFlight-- {
+			<-commits
+		}
+	}()
 	assign := func() {
 		for len(idle) > 0 && len(pending) > 0 {
 			w := idle[0]
@@ -399,28 +436,36 @@ func (p *runPool) loop(ctx context.Context) {
 					continue
 				}
 			}
-			var commitErr error
-			if req.createTask != nil {
-				req.taskID, commitErr = req.createTask(w.runID)
-				if commitErr == nil && req.taskID == "" {
-					commitErr = fmt.Errorf("run pool: creator returned empty task identity")
+			claim := func() string {
+				var commitErr error
+				if req.createTask != nil {
+					req.taskID, commitErr = req.createTask(w.runID)
+					if commitErr == nil && req.taskID == "" {
+						commitErr = fmt.Errorf("run pool: creator returned empty task identity")
+					}
+				} else {
+					commitErr = req.commit(w.runID)
 				}
-			} else {
-				commitErr = req.commit(w.runID)
-			}
-			if err := commitErr; err != nil {
+				if err := commitErr; err != nil {
+					releaseSessionFence()
+					replyConsume(req, runConsumeResp{err: err})
+					// A failed commit may already have persisted execution identity.
+					// Fence this unit before releasing its slot; never lend it again.
+					replyWait(w.req, runWaitResp{err: err})
+					return w.runID
+				}
+				p.runs.assigned(w.runID, req.reservation)
+				replyWait(w.req, runWaitResp{taskID: req.taskID, ok: true})
+				replyConsume(req, runConsumeResp{runID: w.runID})
 				releaseSessionFence()
-				replyConsume(req, runConsumeResp{err: err})
-				// A failed commit may already have persisted execution identity.
-				// Fence this unit before releasing its slot; never lend it again.
-				replyWait(w.req, runWaitResp{err: err})
-				queueControl(runControlReq{op: "stop", runID: w.runID})
-				continue
+				return ""
 			}
-			p.runs.assigned(w.runID, req.reservation)
-			replyWait(w.req, runWaitResp{taskID: req.taskID, ok: true})
-			replyConsume(req, runConsumeResp{runID: w.runID})
-			releaseSessionFence()
+			if commits != nil && req.createTask != nil && inFlight < cap(commits) {
+				inFlight++
+				go func() { commits <- claim() }()
+			} else if failed := claim(); failed != "" {
+				queueControl(runControlReq{op: "stop", runID: failed})
+			}
 		}
 	}
 
@@ -459,6 +504,11 @@ func (p *runPool) loop(ctx context.Context) {
 				replyConsume(req, runConsumeResp{err: ctx.Err()})
 			}
 			return
+		case failed := <-commits:
+			inFlight--
+			if failed != "" {
+				queueControl(runControlReq{op: "stop", runID: failed})
+			}
 		case controlOut <- control:
 			poolStage(control.runID, "control_sent_"+control.op, time.Now())
 			if controlIsStop {
@@ -482,6 +532,9 @@ func (p *runPool) loop(ctx context.Context) {
 				continue
 			}
 			pending = append(pending, req)
+			if burstReserve < p.size {
+				lastDemand = time.Now()
+			}
 			assign()
 			trimIdle()
 			created := ensure()

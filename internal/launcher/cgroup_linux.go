@@ -25,6 +25,15 @@ func (s *Systemd) PruneSandboxCgroup(ctx context.Context, unit string) error {
 	if !sandboxInstance.MatchString(unit) {
 		return fmt.Errorf("launcher: invalid sandbox runner instance %q", unit)
 	}
+	if s.delegated.handles(unit) {
+		defer s.delegated.lock(unit)()
+		root, err := os.OpenRoot(s.delegated.parent)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return pruneRun(ctx, root, unit)
+	}
 	root, err := os.OpenRoot("/sys/fs/cgroup/sandbox.slice/sandbox-runner.slice")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

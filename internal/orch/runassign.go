@@ -60,6 +60,10 @@ func (o *Orchestrator) WaitAssignment(ctx context.Context, kind, runID string) (
 
 func (o *Orchestrator) PostSandboxResult(ctx context.Context, runID, sandboxID string, result configsock.SandboxExecutionResult) error {
 	inserted, err := o.st.AcceptSandboxExecutionResult(ctx, sandboxID, runID, result)
+	if errors.Is(err, store.ErrDeletingRunExited) {
+		// Delete already owns the fence. Never finalize a second time.
+		return nil
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrSandboxExecutionOwnership) || errors.Is(err, store.ErrSandboxResultConflict) {
 			return configsock.RejectSandboxReport(err)
