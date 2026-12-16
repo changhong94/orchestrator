@@ -276,6 +276,10 @@ func (p *runPool) loop(ctx context.Context) {
 	burstReserve := p.size
 	if p.preparedVM && p.prepareConcurrency > 1 && os.Getenv("KUASAR_BURST_RESERVE") == "1" {
 		burstReserve = min(p.size, p.prepareConcurrency)
+		// Keep the sustained reserve separate from concurrent start permits.
+		if os.Getenv("KUASAR_SECOND_WAVE") == "1" {
+			burstReserve = min(p.size, 28)
+		}
 	}
 	ensure := func() []string {
 		target := p.size

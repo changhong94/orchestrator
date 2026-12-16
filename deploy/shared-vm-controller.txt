@@ -161,3 +161,31 @@ vsock CONNECT timeout before the restore request. An identical repeat
 completed successfully. The cause remains unresolved. Count such failures
 in workload results and monitor the activation-to-Ready interval as well
 as API latency. Keep segmented as the default.
+
+Optional sustained scoring settings (64 prepared VMs)
+
+Set prepare_concurrency to 14 in the prepared VM pool. Keep the shared
+service and conductor settings above and add these to their respective
+[Service] sections.
+
+    # shared controller
+    Environment=RESTO_CPU_PHASE=1 RESTO_SHORT_DECAY=1
+    # conductor
+    Environment=KUASAR_SECOND_WAVE=1
+
+With KUASAR_BURST_RESERVE=1 and parallel preparation, SECOND_WAVE targets
+up to 28 spare VMs during demand, bounded by pool size. Quiet periods
+restore the full reserve. The 14 concurrent preparation permits still apply.
+
+CPU_PHASE requires KUASAR_RESTORE_SHARE and a prepared VM leaf with
+baseline cpu.weight 200. After Ready and 40 ms of CPU consumption, the
+weight drops to 100 for at most 350 ms with SHORT_DECAY (one second
+without it). SHORT_DECAY also checks for 500 ms of cumulative CPU use
+during the next 24 polls at 120 ms intervals. Heavy tasks receive weight
+100 for up to eight seconds. Check timeout-sensitive workloads before
+enabling this policy. No quota changes are made. Remove both phase flags
+and SECOND_WAVE to return to the original policy.
+
+The 64-client replay also used experimental registration, VM networking,
+restore scheduling and direct file upload. These settings alone do not
+reproduce that complete deployment.
