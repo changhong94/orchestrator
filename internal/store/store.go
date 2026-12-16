@@ -29,6 +29,7 @@ import (
 )
 
 type Store struct {
+	short        shortQueue
 	wal          *walMaintenance
 	db           *sql.DB
 	readers      *sql.DB
@@ -1160,7 +1161,7 @@ func (s *Store) CommitStartingRunning(ctx context.Context, id, runID string) (bo
 	if runID == "" {
 		return false, fmt.Errorf("store: commit starting running sandbox %s: empty run id", id)
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.shortExec(ctx, `
 		UPDATE sandboxes SET state=?, launch_mode='', pause_reason='', resource_obligation=0, pressure_version=pressure_version+1, pressure_since_ns=0, running_since_ns=?
 		 WHERE id=? AND state=? AND run_id=? AND sandbox_result_run_id=''
 		   AND ((launch_mode='image' AND resume_source_kind='' AND resume_source_ref='' AND resume_sandbox_ref='') OR
@@ -1207,13 +1208,8 @@ func (s *Store) CommitPreparedRunning(ctx context.Context, expected *types.Sandb
 		return false, err
 	}
 	mark("metadata_encode")
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-	mark("connection_wait")
-	result, err := conn.ExecContext(ctx, `
+	mark("enqueue_write")
+	result, err := s.shortExec(ctx, `
 		UPDATE sandboxes SET state=?, launch_mode='', pause_reason='', resource_obligation=0, pressure_version=pressure_version+1, pressure_since_ns=0, running_since_ns=?, resume_source_kind=?, resume_source_ref=?, resume_sandbox_ref=?,metadata_json=?,workspace_plan_enc=?
 		 WHERE id=? AND state=? AND run_id=? AND launch_mode=? AND template_id=? AND created_unix=?
 		   AND sandbox_result_run_id=''
@@ -1398,7 +1394,7 @@ func (s *Store) BeginSandboxDelete(ctx context.Context, sb *types.Sandbox) (bool
 	if sb == nil || sb.ID == "" {
 		return false, errors.New("store: begin sandbox delete requires a sandbox")
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.shortExec(ctx, `
 		UPDATE sandboxes SET resource_obligation=0, pause_reason='', pressure_version=pressure_version+CASE WHEN state='deleting' THEN 0 ELSE 1 END, state=?, launch_mode='', dead_unix=0
 		 WHERE id=? AND state=? AND launch_mode=?
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
@@ -1422,7 +1418,7 @@ func (s *Store) ClearRunningNetwork(ctx context.Context, sb *types.Sandbox) (boo
 	if sb == nil || sb.ID == "" || (sb.State != types.StateRunning && sb.State != types.StatePausing) || sb.VswitchPort == "" {
 		return false, errors.New("store: clear running network requires a running sandbox with a port")
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.shortExec(ctx, `
 		UPDATE sandboxes
 		   SET floatingip='', vswitch_port='', inner_ip='', port_mac=''
 		 WHERE id=? AND state=? AND launch_mode=?
@@ -1446,7 +1442,7 @@ func (s *Store) ClearDeletingNetwork(ctx context.Context, sb *types.Sandbox) (bo
 	if sb == nil || sb.ID == "" || sb.State != types.StateDeleting || sb.VswitchPort == "" {
 		return false, errors.New("store: clear deleting network requires a deleting sandbox with a port")
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.shortExec(ctx, `
 		UPDATE sandboxes
 		   SET floatingip='', vswitch_port='', inner_ip='', port_mac=''
 		 WHERE id=? AND state=? AND launch_mode=?
@@ -1471,7 +1467,7 @@ func (s *Store) DeleteFinalizedSandbox(ctx context.Context, sb *types.Sandbox) (
 	if sb == nil || sb.ID == "" || sb.State != types.StateDeleting {
 		return false, errors.New("store: finalize sandbox delete requires a deleting sandbox")
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := s.shortExec(ctx, `
 		DELETE FROM sandboxes
 		 WHERE id=? AND state=? AND launch_mode=?
 		   AND run_id=? AND floatingip=? AND vswitch_port=? AND inner_ip=? AND port_mac=?
@@ -2586,7 +2582,9 @@ func (s *Store) AllowedKeyPairByAPISecretFingerprint(ctx context.Context, finger
 		return KeyPair{}, false, err
 	}
 	var apiHash, apiEnc, manifestHash, manifestEnc string
-	err := s.db.QueryRowContext(ctx, `
+	// Short standalone lookup on a fresh committed WAL snapshot.
+	// No transaction, owner check, or writer mutation is moved to the reader.
+	err := s.readDB().QueryRowContext(ctx, `
 SELECT api_secret_hash,api_secret_enc,manifest_key_hash,manifest_key_enc
 FROM manifest_keys
 WHERE api_secret_hash=? AND (expires_unix=0 OR expires_unix>?)`,

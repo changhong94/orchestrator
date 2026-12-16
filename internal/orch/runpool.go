@@ -276,10 +276,34 @@ func (p *runPool) loop(ctx context.Context) {
 	burstReserve := p.size
 	if p.preparedVM && p.prepareConcurrency > 1 && os.Getenv("KUASAR_BURST_RESERVE") == "1" {
 		burstReserve = min(p.size, p.prepareConcurrency)
-		// Keep the sustained reserve separate from concurrent start permits.
+		// Keep the sustained reserve independent of preparation fanout.
+		// Only the refill target changes. Never raise the concurrent start limit.
 		if os.Getenv("KUASAR_SECOND_WAVE") == "1" {
 			burstReserve = min(p.size, 28)
 		}
+	}
+	// One FIFO writer per prepared pool. A pending ID only reserves a
+	// preparation permit. It cannot start, register a session or be assigned.
+	var registrations chan string
+	var registered chan runStartDone
+	registering := make(map[string]bool)
+	if p.preparedVM && p.prepareConcurrency > 1 && os.Getenv("KUASAR_REG_PIPE") == "1" {
+		registrations = make(chan string, p.prepareConcurrency)
+		registered = make(chan runStartDone, p.prepareConcurrency)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for id := range registrations {
+				if ctx.Err() != nil {
+					return
+				}
+				err := p.runs.register(id, p)
+				registered <- runStartDone{runID: id, err: err}
+			}
+		}()
+		// At most prepareConcurrency results can be outstanding. Join the
+		// writer before forgetWaiting so it cannot publish after shutdown.
+		defer func() { close(registrations); <-done }()
 	}
 	ensure := func() []string {
 		target := p.size
@@ -296,6 +320,13 @@ func (p *runPool) loop(ctx context.Context) {
 			if err != nil {
 				p.log.Error("run pool: new run id", "kind", p.kind, "err", err)
 				return created
+			}
+			if registrations != nil {
+				starting[runID] = startingRun{}
+				registering[runID] = true
+				created = append(created, runID)
+				registrations <- runID
+				continue
 			}
 			if err := p.runs.register(runID, p); err != nil {
 				break
@@ -508,6 +539,17 @@ func (p *runPool) loop(ctx context.Context) {
 				replyConsume(req, runConsumeResp{err: ctx.Err()})
 			}
 			return
+		case result := <-registered:
+			delete(registering, result.runID)
+			if result.err != nil {
+				delete(starting, result.runID)
+				removeStartAttempt(result.runID, result.err)
+				failExhausted()
+				continue
+			}
+			if ctx.Err() == nil {
+				queueControl(runControlReq{op: "start", runID: result.runID})
+			}
 		case failed := <-commits:
 			inFlight--
 			if failed != "" {
@@ -558,7 +600,7 @@ func (p *runPool) loop(ctx context.Context) {
 				}
 			})
 			st, ok := starting[req.runID]
-			if !ok {
+			if !ok || registering[req.runID] {
 				replyWait(req, runWaitResp{ok: false, err: fmt.Errorf("run %s is not starting", req.runID)})
 				continue
 			}

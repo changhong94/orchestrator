@@ -51,7 +51,7 @@ func (s *Store) SaveRunPoolOwnership(ctx context.Context, r RunPoolOwnership) er
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO run_pool_ownership(run_id,ownership) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET ownership=excluded.ownership
+	res, err := s.shortExec(ctx, `INSERT INTO run_pool_ownership(run_id,ownership) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET ownership=excluded.ownership
  WHERE json_extract(run_pool_ownership.ownership,'$.kind')=json_extract(excluded.ownership,'$.kind')
  AND json_extract(run_pool_ownership.ownership,'$.pool')=json_extract(excluded.ownership,'$.pool')
  AND json_extract(run_pool_ownership.ownership,'$.resource_pool')=json_extract(excluded.ownership,'$.resource_pool')
@@ -66,7 +66,7 @@ func (s *Store) SaveRunPoolOwnership(ctx context.Context, r RunPoolOwnership) er
 	return err
 }
 func (s *Store) DeleteRunPoolOwnership(ctx context.Context, runID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM run_pool_ownership WHERE run_id=?`, runID)
+	_, err := s.shortExec(ctx, `DELETE FROM run_pool_ownership WHERE run_id=?`, runID)
 	return err
 }
 func (s *Store) RunPoolOwnerships(ctx context.Context) ([]RunPoolOwnership, error) {

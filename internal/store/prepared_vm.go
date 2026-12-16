@@ -24,7 +24,9 @@ type PreparedVMLease struct {
 
 func (s *Store) GetPreparedVM(ctx context.Context, runID string) (*PreparedVMLease, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, "SELECT record FROM prepared_vm_leases WHERE run_id=?", runID).Scan(&raw)
+	// Short standalone lookup on a fresh committed WAL snapshot.
+	// No transaction, owner check, or writer mutation is moved to the reader.
+	err := s.readDB().QueryRowContext(ctx, "SELECT record FROM prepared_vm_leases WHERE run_id=?", runID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -49,7 +51,7 @@ func (s *Store) SavePreparedVM(ctx context.Context, lease PreparedVMLease) error
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO prepared_vm_leases(run_id,record)
+	result, err := s.shortExec(ctx, `INSERT INTO prepared_vm_leases(run_id,record)
  SELECT ?,? WHERE EXISTS(SELECT 1 FROM run_pool_ownership WHERE run_id=?)`, lease.RunID, string(raw), lease.RunID)
 	if err != nil {
 		return err
@@ -66,7 +68,7 @@ func (s *Store) SavePreparedVM(ctx context.Context, lease PreparedVMLease) error
 
 // DeletePreparedVM follows confirmed runner termination and exact port release.
 func (s *Store) DeletePreparedVM(ctx context.Context, runID string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM prepared_vm_leases WHERE run_id=?", runID)
+	_, err := s.shortExec(ctx, "DELETE FROM prepared_vm_leases WHERE run_id=?", runID)
 	return err
 }
 
